@@ -29,11 +29,11 @@ These choices reduce attack surface, reduce dependency chain size, and make prod
 
 ## Container tags
 
-Published image: `ghcr.io/nikarh/docker-traefik-cloudflare-gompanion`
+Published image: `ghcr.io/nikarh/docker-traefik-cloudflare-gompanion`, for `linux/amd64`, `linux/arm64/v8` and
+`linux/arm/v7`.
 
 Main branch tags:
 - `:main` latest build from `main`.
-- `:latest` latest build from `main`.
 - `:sha-<commit>` immutable commit build.
 
 Release tags:
@@ -41,7 +41,23 @@ Release tags:
 - `:<major>.<minor>.<patch>` exact semver image tag (`:1.2.3`).
 - `:<major>.<minor>` moving minor line (`:1.2`).
 - `:<major>` moving major line (`:1`).
-- `:latest` points to the latest released version.
+- `:latest` the latest released version.
+
+Releases are made by hand with the Release workflow (patch, minor or major), which updates `CHANGELOG.md`, tags the
+commit and creates the GitHub release; the image of a release, like every build of `main`, is pushed only once its
+commit is on `main`.
+
+### Verifying an image
+
+Every image carries an SBOM and SLSA provenance of each platform from BuildKit, and GitHub's signed attestations: the
+provenance of the image, and an SPDX SBOM of each platform.
+
+```sh
+gh attestation verify oci://ghcr.io/nikarh/docker-traefik-cloudflare-gompanion:latest \
+  -R nikarh/docker-traefik-cloudflare-gompanion
+gh attestation verify oci://ghcr.io/nikarh/docker-traefik-cloudflare-gompanion:latest \
+  -R nikarh/docker-traefik-cloudflare-gompanion --predicate-type https://spdx.dev/Document/v2.3
+```
 
 ## Runtime user and Docker socket access
 

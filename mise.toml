@@ -1,0 +1,21 @@
+# Tools for the checks and the release workflows, at pinned versions (mise verifies their checksums). Go itself comes
+# from go.mod (actions/setup-go in CI).
+[tools]
+golangci-lint = "2.16.0"
+# The changelog and the release notes.
+git-cliff = "2.14.2"
+# The SBOMs of the images, and the check of what scanners see in them.
+syft = "1.57.2"
+
+[tasks.lint]
+description = "gofmt check and golangci-lint"
+run = ['test -z "$(gofmt -l cmd)" || { gofmt -l cmd; exit 1; }', "golangci-lint run"]
+
+[tasks.test]
+description = "Unit tests"
+run = "go test ./..."
+
+[tasks.ci]
+description = "Everything CI's checks job runs"
+depends = ["lint", "test"]
+run = "scripts/check-actions.sh"

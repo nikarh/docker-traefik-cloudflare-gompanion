@@ -1,5 +1,9 @@
 name: Dependabot auto-merge
 
+# Merges Dependabot's pull requests once every required check is green, so nobody has to.
+# Not its GitHub Actions updates: those wait for a review by hand.
+# Runs when CI or Security finishes on a pull request, and every 6 hours in case a run was missed.
+
 on:
   workflow_run:
     workflows: ["CI", "Security"]
@@ -22,7 +26,8 @@ jobs:
   merge:
     name: Merge green Dependabot PRs
     if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.event != 'push' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - name: Merge green Dependabot PRs
         env:
@@ -32,10 +37,10 @@ jobs:
           GH_REPO: ${{ github.repository }}
           REQUIRED_CHECKS: |
             checks
-            build-binaries (linux, amd64, traefik-cloudflare-gompanion-linux-amd64)
-            build-binaries (linux, arm, 7, traefik-cloudflare-gompanion-linux-armv7)
-            build-binaries (linux, arm64, traefik-cloudflare-gompanion-linux-arm64)
-            build-binaries (linux, arm64, traefik-cloudflare-gompanion-linux-armv8)
+            build-binaries (traefik-cloudflare-gompanion-linux-amd64)
+            build-binaries (traefik-cloudflare-gompanion-linux-armv7)
+            build-binaries (traefik-cloudflare-gompanion-linux-arm64)
+            build-binaries (traefik-cloudflare-gompanion-linux-armv8)
             codeql
         run: |
           set -euo pipefail

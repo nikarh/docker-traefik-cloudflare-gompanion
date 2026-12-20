@@ -1,0 +1,239 @@
+name: Publish
+
+# Builds the container image (ghcr.io/nikarh/docker-traefik-cloudflare-gompanion, linux/amd64, linux/arm64/v8 and
+# linux/arm/v7) of a commit of main and pushes it with its SBOMs and signed attestations. Called by CI on every push to
+# main (`ref`: the commit; tags `main` and `sha-<commit>`) and by Release (`ref`: the new vX.Y.Z tag; tags `vX.Y.Z`,
+# `X.Y.Z`, `X.Y`, `X` and `latest`).
+#
+# Each job holds one thing at most, so that the tools a build runs (Go, BuildKit, the base images, Syft) never meet a
+# credential:
+#
+# - gate: the commit must be on main, so that only what went through main's checks is ever published. The build checks
+#   out the ref and stops if it has moved since.
+# - image-build: builds and checks the image, with a read-only token and no secrets.
+# - image-push: packages: write, running only skopeo (the runner's) on the image image-build made.
+# - attest-image: GitHub's OIDC token for the attestations, running only actions/attest.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: A release tag (vX.Y.Z) or a commit of main
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: A release tag (vX.Y.Z) or a commit of main to (re)publish
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  REF: ${{ inputs.ref }}
+  # ghcr.io/nikarh/docker-traefik-cloudflare-gompanion
+  IMAGE: ghcr.io/${{ github.repository }}
+  PLATFORMS: linux/amd64,linux/arm64/v8,linux/arm/v7
+
+jobs:
+  gate:
+    name: Check the commit
+    if: github.repository_owner == 'nikarh'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      commit: ${{ steps.commit.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The commit is on main
+        id: commit
+        run: |
+          set -euo pipefail
+          if [[ $REF =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            git fetch --force origin "refs/tags/$REF:refs/tags/$REF" main
+            commit=$(git rev-parse "refs/tags/$REF^{commit}")
+          elif [[ $REF =~ ^[0-9a-f]{40}$ ]]; then
+            git fetch origin main
+            commit=$REF
+          else
+            echo "::error::$REF is neither a release tag (vX.Y.Z) nor a full commit hash"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$commit" origin/main; then
+            echo "::error::$REF ($commit) is not on main: only commits of main are published"
+            exit 1
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "Publishing $REF at $commit"
+
+  # The image of every platform as one OCI archive, checked, with an SBOM of each platform. Go cross-compiles and the
+  # CA bundle comes from the build platform's Alpine, so no platform is emulated.
+  image-build:
+    name: Image
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.REF }}
+          persist-credentials: false
+      - name: The ref is still at the commit the gate checked
+        env:
+          COMMIT: ${{ needs.gate.outputs.commit }}
+        run: test "$(git rev-parse HEAD)" = "$COMMIT"
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          install_args: syft
+          cache_save: false
+      - name: Check it runs read-only, without capabilities, as nobody, and what scanners see in it (amd64)
+        run: |
+          set -euo pipefail
+          docker build -q --provenance=false -t gompanion:check . > /dev/null
+          scripts/image-check.sh gompanion:check
+          # Scanners see the Go modules in the binary.
+          sbom=$(SYFT_CHECK_FOR_APP_UPDATE=false syft scan -q docker:gompanion:check -o json)
+          jq -e 'any(.artifacts[]; .name == "github.com/moby/moby/client" and .type == "go-module")' <<<"$sbom" > /dev/null
+      - name: Build the image (every platform)
+        id: build
+        env:
+          COMMIT: ${{ needs.gate.outputs.commit }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/image"
+          cd "$RUNNER_TEMP/image"
+          if [[ $REF == v* ]]; then
+            version=${REF#v}
+            tags=("$REF" "$version" "${version%.*}" "${version%%.*}" latest)
+          else
+            version=$COMMIT
+            tags=(main "sha-$COMMIT")
+          fi
+          printf '%s\n' "${tags[@]}" > tags
+          docker buildx create --use --driver docker-container > /dev/null
+          # With BuildKit's attestations of each platform: an SBOM (its Syft scan of the image, which reads the Go
+          # modules in the binary) and SLSA provenance. Its max mode records the build's arguments and the Dockerfile:
+          # the labels below, nothing secret. They show as unknown/unknown platforms in the index.
+          docker buildx build --sbom=true --provenance=mode=max --platform "$PLATFORMS" \
+            --label "org.opencontainers.image.version=$version" --label "org.opencontainers.image.revision=$COMMIT" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --output "type=oci,dest=image.tar" "$GITHUB_WORKSPACE"
+          # The index of every platform: what is pushed, under the same digest (image-push checks it).
+          digest=$(tar -xOf image.tar index.json | jq -r '.manifests[0].digest')
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "$digest" > digest
+          # The SBOM of each platform's image, for the signed attestations (attest-image).
+          # name:architecture:variant, as in $PLATFORMS (arm64 matches with or without its v8).
+          for platform in amd64:amd64: arm64:arm64: armv7:arm:v7; do
+            IFS=: read -r name arch variant <<<"$platform"
+            skopeo copy -q --override-os linux --override-arch "$arch" ${variant:+--override-variant "$variant"} \
+              oci-archive:image.tar "docker-archive:$RUNNER_TEMP/$name.tar"
+            SYFT_CHECK_FOR_APP_UPDATE=false syft scan -q "docker-archive:$RUNNER_TEMP/$name.tar" \
+              --source-name "$IMAGE" --source-version "${tags[0]}-$name" -o "spdx-json=sbom-$name.spdx.json"
+            rm "$RUNNER_TEMP/$name.tar"
+          done
+          ls -l
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oci-image
+          path: ${{ runner.temp }}/image
+          if-no-files-found: error
+          retention-days: 1
+
+  # Pushes the OCI archive as it is (same digest, BuildKit's attestations included), under each tag.
+  image-push:
+    name: Push the image
+    needs: image-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: oci-image
+          path: image
+      - name: Push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export REGISTRY_AUTH_FILE="$RUNNER_TEMP/auth.json"
+          skopeo login -u "$GITHUB_ACTOR" --password-stdin ghcr.io <<<"$GH_TOKEN"
+          mapfile -t tags < image/tags
+          digest=$(cat image/digest)
+          for tag in "${tags[@]}"; do
+            if ! [[ $tag =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+              echo "::error::not a tag: $tag"
+              exit 1
+            fi
+            skopeo copy -q --all --preserve-digests oci-archive:image/image.tar "docker://$IMAGE:$tag"
+            pushed=$(skopeo inspect --raw "docker://$IMAGE:$tag" | sha256sum | cut -d' ' -f1)
+            if [[ "sha256:$pushed" != "$digest" ]]; then
+              echo "::error::$IMAGE:$tag is sha256:$pushed, not the built $digest"
+              exit 1
+            fi
+          done
+          echo "Pushed \`$IMAGE\`: ${tags[*]}, digest \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # Signed with GitHub's Sigstore identity of this workflow: `gh attestation verify` checks the image was built here.
+  # Provenance of the image (the index of every platform) and the SBOM of each platform, also pushed to the registry.
+  attest-image:
+    name: Attest the image
+    needs: [image-build, image-push]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: oci-image
+          path: image
+      # actions/attest pushes the attestations with docker's credentials.
+      - name: Log in to the registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+      - name: Attest the provenance of the image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.image-build.outputs.digest }}
+          push-to-registry: true
+          # Storage records are for repositories of organizations only.
+          create-storage-record: false
+      - name: Attest the SBOM of the image (amd64)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.image-build.outputs.digest }}
+          sbom-path: image/sbom-amd64.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+      - name: Attest the SBOM of the image (arm64)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.image-build.outputs.digest }}
+          sbom-path: image/sbom-arm64.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+      - name: Attest the SBOM of the image (arm/v7)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.image-build.outputs.digest }}
+          sbom-path: image/sbom-armv7.spdx.json
+          push-to-registry: true
+          create-storage-record: false
