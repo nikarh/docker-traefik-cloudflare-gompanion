@@ -16,7 +16,8 @@ RUN set -eux; \
     if [ "$TARGETARCH" = "arm" ] && [ -n "$TARGETVARIANT" ]; then GOARM="${TARGETVARIANT#v}"; fi; \
     CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" GOARM="${GOARM}" go build -trimpath -ldflags='-s -w -extldflags "-static"' -o /out/cloudflare-companion ./cmd/cloudflare-companion
 
-FROM alpine:3.25 AS certs
+# The CA bundle is the same for every platform: taken from the build platform's Alpine, so no emulation is needed.
+FROM --platform=$BUILDPLATFORM alpine:3.25 AS certs
 RUN apk add --no-cache ca-certificates
 
 FROM scratch
